@@ -436,6 +436,7 @@ async function viewDashboard(el) {
     h('div', { class: 'kpis' },
       tile(k.active_assets.toLocaleString(), 'Active assets', '#/list/assets?view=active'),
       tile(pct == null ? '–' : `${pct}%`, 'PM completion (due so far this month)', '#/reports/pm_compliance', pct == null ? '' : pct >= 95 ? 'ok' : pct >= 85 ? 'warn' : 'bad'),
+      tile(k.pm_documented_pct == null ? '–' : `${k.pm_documented_pct}%`, 'PM compliance, documented blocks counted', '#/reports/pm_compliance_documented', k.pm_documented_pct == null ? '' : k.pm_documented_pct >= 90 ? 'ok' : k.pm_documented_pct >= 75 ? 'warn' : 'bad'),
       tile(k.open_wos, 'Open work orders', '#/list/work_orders?view=open'),
       tile(k.overdue_wos, 'Overdue work orders', '#/list/work_orders?view=overdue', k.overdue_wos ? 'bad' : 'ok'),
       tile(k.overdue_pms, 'Overdue PM schedules', '#/list/pm_schedules?view=overdue', k.overdue_pms ? 'bad' : 'ok'),

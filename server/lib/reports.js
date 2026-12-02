@@ -36,6 +36,14 @@ function dashboard(db, user) {
       FROM work_orders WHERE pm_schedule_id IS NOT NULL AND status <> 'Cancelled' AND due_date >= ? AND due_date < ?`, start, end);
     series.push({ month: start.slice(0, 7), total: r.total, done: r.done || 0, ontime: r.ontime || 0, pct: r.total ? r2(100 * (r.done || 0) / r.total) : null });
   }
+  // Nuvolo-rule compliance for the current month: a PM counts when it closed, or
+  // when it is parked in a state that documents why the device could not be seen.
+  const documentedPm = one(`SELECT COUNT(*) total, SUM(CASE WHEN status IN ${DONE} THEN 1 ELSE 0 END) done,
+    SUM(CASE WHEN status NOT IN ${DONE} AND (status IN ('Awaiting Parts','On Hold') OR unable_to_locate = 1
+      OR EXISTS (SELECT 1 FROM utl_events u WHERE u.work_order_id = work_orders.id)
+      OR (vendor_id IS NOT NULL AND status NOT IN ${DONE})) THEN 1 ELSE 0 END) blocked
+    FROM work_orders WHERE pm_schedule_id IS NOT NULL AND status <> 'Cancelled' AND due_date >= ? AND due_date < ?`,
+    monthStart, addDays(t, 1));
   const mttr = one(`SELECT AVG((julianday(completed_at) - julianday(COALESCE(started_at, requested_at))) * 24) h, COUNT(*) n
     FROM work_orders WHERE type = 'Corrective' AND status IN ${DONE} AND completed_at >= ?`, addDays(t, -90) + 'T');
   const byPriority = db.prepare(`SELECT priority, COUNT(*) n FROM work_orders WHERE status NOT IN ${OPEN} GROUP BY priority`).all();
@@ -48,6 +56,9 @@ function dashboard(db, user) {
     unassigned_wos: one(`SELECT COUNT(*) n FROM work_orders WHERE status NOT IN ${OPEN} AND assigned_to IS NULL`).n,
     pm_completion_pct: series[series.length - 1].pct,
     pm_completion_prev_pct: series[series.length - 2].pct,
+    pm_documented_pct: documentedPm.total ? r2(100 * ((documentedPm.done || 0) + (documentedPm.blocked || 0)) / documentedPm.total) : null,
+    pm_documented_blocked: documentedPm.blocked || 0,
+    pm_documented_untouched: (documentedPm.total || 0) - (documentedPm.done || 0) - (documentedPm.blocked || 0),
     overdue_pms: one('SELECT COUNT(*) n FROM pm_schedules WHERE active = 1 AND next_due < ? AND (deferred_until IS NULL OR deferred_until < ?)', t, t).n,
     mttr_hours: r2(mttr.h), mttr_count: mttr.n,
     new_requests: one("SELECT COUNT(*) n FROM service_requests WHERE status IN ('New','Triaged')").n,
@@ -179,6 +190,65 @@ const REPORTS = {
         r.life_support_pct = r.life_support ? r2(100 * r.life_support_done / r.life_support) : null;
       }
       return { columns: cols('facility:Facility,department:Department,scheduled:Scheduled:int,completed:Completed:int,completion_pct:Completion %:pct,on_time:On Time:int,on_time_pct:On Time %:pct,overdue:Overdue Open:int,utl:Unable To Locate:int,life_support_pct:Life Support %:pct'), rows };
+    },
+  },
+  // Compliance the way the source Nuvolo instance reports it. A PM counts when it
+  // closed inside the period, or when it sits in a state that documents why the
+  // device could not be inspected: awaiting parts, on hold, unable to locate, or
+  // sitting with an external service provider. An untouched PM scores zero even
+  // though it is open, because "still open" is not a reason, it is the absence of
+  // one. The straight completed/scheduled number is kept alongside for compare.
+  pm_compliance_documented: {
+    title: 'PM Compliance (Documented Block Rule)', filters: ['facility_id', 'from', 'to'],
+    run(db, q) {
+      const { from, to } = range(q);
+      const p = [];
+      let fw = '';
+      if (q.facility_id) { fw = 'AND a.facility_id = ?'; p.push(Number(q.facility_id)); }
+      const rows = db.prepare(`WITH pm AS (
+          SELECT w.id, w.status, a.facility_id, a.department_id,
+            CASE WHEN w.status IN ${DONE} AND substr(w.completed_at,1,10) BETWEEN ? AND ? THEN 1 ELSE 0 END performed,
+            CASE WHEN w.status IN ('Awaiting Parts','On Hold') OR w.unable_to_locate = 1
+      OR EXISTS (SELECT 1 FROM utl_events u WHERE u.work_order_id = w.id)
+      OR (w.vendor_id IS NOT NULL AND w.status NOT IN ${DONE}) THEN 1 ELSE 0 END documented
+          FROM work_orders w JOIN pm_schedules s ON s.id = w.pm_schedule_id LEFT JOIN assets a ON a.id = w.asset_id
+          WHERE w.status <> 'Cancelled' AND w.due_date BETWEEN ? AND ? ${fw})
+        SELECT COALESCE(f.name,'(none)') facility, COALESCE(d.name,'(none)') department, COUNT(*) scheduled,
+          SUM(pm.performed) performed,
+          SUM(CASE WHEN pm.performed = 0 AND pm.documented = 1 THEN 1 ELSE 0 END) blocked,
+          SUM(CASE WHEN pm.performed = 0 AND pm.documented = 0 THEN 1 ELSE 0 END) untouched
+        FROM pm LEFT JOIN facilities f ON f.id = pm.facility_id LEFT JOIN departments d ON d.id = pm.department_id
+        GROUP BY f.name, d.name ORDER BY f.name, d.name`).all(from, to, from, to, ...p);
+      for (const r of rows) {
+        r.compliance_pct = r.scheduled ? r2(100 * (r.performed + r.blocked) / r.scheduled) : null;
+        r.straight_pct = r.scheduled ? r2(100 * r.performed / r.scheduled) : null;
+      }
+      return { columns: cols('facility:Facility,department:Department,scheduled:Scheduled:int,performed:Performed:int,blocked:Documented Block:int,untouched:Untouched:int,compliance_pct:Compliance %:pct,straight_pct:Completed %:pct'), rows };
+    },
+  },
+  pm_not_counted: {
+    title: 'PM Not Counted, With Reason', filters: ['facility_id', 'from', 'to'],
+    run(db, q) {
+      const { from, to } = range(q);
+      const p = [];
+      let fw = '';
+      if (q.facility_id) { fw = 'AND a.facility_id = ?'; p.push(Number(q.facility_id)); }
+      const rows = db.prepare(`SELECT w.wo_number, w.status, w.due_date, a.asset_tag, a.control_number,
+          COALESCE(f.name,'(none)') facility, COALESCE(d.name,'(none)') department, u.full_name assigned,
+          CASE w.status
+            WHEN 'Open' THEN 'Not started. An untouched PM scores zero.'
+            WHEN 'Assigned' THEN 'Assigned, but no work logged against it.'
+            WHEN 'In Progress' THEN 'Started, never closed and never documented as blocked.'
+            ELSE w.status || ': no close and no documented block.' END reason
+        FROM work_orders w JOIN pm_schedules s ON s.id = w.pm_schedule_id
+        LEFT JOIN assets a ON a.id = w.asset_id LEFT JOIN users u ON u.id = w.assigned_to
+        LEFT JOIN facilities f ON f.id = a.facility_id LEFT JOIN departments d ON d.id = a.department_id
+        WHERE w.status <> 'Cancelled' AND w.due_date BETWEEN ? AND ?
+          AND w.status NOT IN ${DONE} AND NOT (CASE WHEN w.status IN ('Awaiting Parts','On Hold') OR w.unable_to_locate = 1
+      OR EXISTS (SELECT 1 FROM utl_events u WHERE u.work_order_id = w.id)
+      OR (w.vendor_id IS NOT NULL AND w.status NOT IN ${DONE}) THEN 1 ELSE 0 END) ${fw}
+        ORDER BY w.due_date, w.wo_number`).all(from, to, ...p);
+      return { columns: cols('wo_number:WO #,due_date:Due:date,asset_tag:Asset,control_number:Control #,facility:Facility,department:Department,assigned:Assigned To,status:Status,reason:Why It Does Not Count'), rows };
     },
   },
   overdue_pm: {

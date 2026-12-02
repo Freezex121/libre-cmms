@@ -618,7 +618,10 @@ function serveStatic(req, res, pathname) {
 
 async function handle(req, res) {
   securityHeaders(res);
-  const url = new URL(req.url, 'http://localhost');
+  // A path like "//" is a protocol-relative URL and throws in the URL parser, which
+  // used to take the whole process down. Reject malformed targets instead.
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch { return send(res, 400, 'Bad request', 'text/plain'); }
   const pathname = url.pathname;
   if (!pathname.startsWith('/api/')) {
     if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'Method not allowed', 'text/plain');

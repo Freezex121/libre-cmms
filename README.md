@@ -49,6 +49,50 @@ On Windows you can double-click `start-libre.cmd`. To install as a service, see 
 * Dashboard plus 15 reports (PM compliance, MTBF/MTTR, cost, replacement priority, cybersecurity, and more) exporting to CSV/Excel and PDF
 * Roles: admin, supervisor, technician, requester, viewer. Full audit trail.
 
+## Fork notes
+
+This is a fork of [BetterBiomed/libre-cmms](https://github.com/BetterBiomed/libre-cmms) maintained at
+[Freezex121/libre-cmms](https://github.com/Freezex121/libre-cmms) for Bear Creek HTM. It tracks upstream
+`main` and adds the pieces listed below.
+
+### PM compliance counts documented blocks
+
+Upstream scores a period as `completed / scheduled`. This fork scores it as:
+
+> A PM counts when it **closed inside the period**, or when it sits in a state that **documents why the
+> device could not be inspected**. Anything else is untouched and scores zero.
+
+A PM is a documented block when it is `Awaiting Parts`, `On Hold`, flagged Unable To Locate (on the work
+order or by a UTL event), or assigned to an external service provider. An untouched PM is not a reason,
+it is the absence of one, so it never lifts the number.
+
+Where it lives:
+
+| Change | File |
+|---|---|
+| `pm_compliance_documented` report: scheduled, performed, documented block, untouched, compliance %, straight completed % | `server/lib/reports.js` |
+| `pm_not_counted` report: every PM that scores zero, with the reason spelled out | `server/lib/reports.js` |
+| Dashboard tile `PM compliance, documented blocks counted`, next to the stock completion tile | `server/lib/reports.js`, `public/js/app.js` |
+| Tests for the rule and the arithmetic | `test/compliance.test.js` |
+
+The two numbers are shown side by side on purpose: the straight completion percentage is what upstream
+reports, and the gap between them is the cost of undocumented PMs.
+
+### Malformed request targets no longer crash the server
+
+`GET //` parses as a protocol-relative URL and threw inside the request handler, which took the process
+down. Malformed targets now return 400 and the server keeps serving (`server/server.js`,
+`test/robustness.test.js`).
+
+### Running on Node 22
+
+Upstream documents Node 24 LTS. On Node 22 the built-in SQLite module needs the flag:
+
+```bash
+node --experimental-sqlite server/server.js
+node --experimental-sqlite --test
+```
+
 ## Building a release
 
 ```powershell
